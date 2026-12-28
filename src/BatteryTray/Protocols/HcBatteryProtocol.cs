@@ -23,6 +23,19 @@ public sealed class HcBatteryProtocol : IProtocol
            && iface.InputReportByteLength >= 64;
 
     public BatteryReading? TryRead(DeviceSpec spec, HidInterfaceInfo iface)
+        => TryReadCore(spec, iface, quickProbe: false);
+
+    /// <summary>
+    /// 定时刷新短探测：只发一次查询、等一次回复（≤约 1.2s），失败直接返回 null，
+    /// 不等 RF 链路、不做离线探测。耳机 dongle 与音频共用 2.4G 链路，
+    /// 长重试链会挤占音频调度造成电音；长等待只留给手动刷新/启动（quickProbe=false）。
+    /// </summary>
+    public BatteryReading? TryRead(
+        DeviceSpec spec, HidInterfaceInfo iface,
+        IReadOnlyList<HidInterfaceInfo> allInterfaces, bool quickProbe)
+        => TryReadCore(spec, iface, quickProbe);
+
+    private BatteryReading? TryReadCore(DeviceSpec spec, HidInterfaceInfo iface, bool quickProbe)
     {
         byte[] QueryFrame(byte cmd, byte sub)
         {
@@ -31,8 +44,9 @@ public sealed class HcBatteryProtocol : IProtocol
             return q;
         }
 
-        // 4 轮主查询（每轮全新通道，单写单读）
-        for (int attempt = 0; attempt < 4; attempt++)
+        // 主查询（每轮全新通道，单写单读）：手动/启动 4 轮，定时短探测只 1 轮
+        int maxAttempts = quickProbe ? 1 : 4;
+        for (int attempt = 0; attempt < maxAttempts; attempt++)
         {
             if (attempt > 0) Thread.Sleep(100);
             using var ch = new HidChannel(iface.DevicePath, iface.InputReportByteLength, iface.OutputReportByteLength);
@@ -45,9 +59,12 @@ public sealed class HcBatteryProtocol : IProtocol
             }
             var resp = ch.ReadTimeout(attempt == 0 ? 900 : 800);
             if (resp != null)
-                Native.ConsoleHelper.WriteLine($"[hc] 原始帧 {Convert.ToHexString(resp.AsSpan(0, Math.Min(12, resp.Length)))}");
+                Native.ConsoleHelper.WriteDebug($"[hc] 原始帧 {Convert.ToHexString(resp.AsSpan(0, Math.Min(12, resp.Length)))}");
             if (TryParseBattery(spec, resp)) return BatteryOf(spec, resp!, fromLinkWait: false);
         }
+
+        // 定时短探测到此为止：不等链路、不离线探测，失败交给上层退避
+        if (quickProbe) return null;
 
         // 耳机刚开机：等 RF 链路建立（每轮仍全新通道）
         for (int w = 0; w < 4; w++)
@@ -59,7 +76,7 @@ public sealed class HcBatteryProtocol : IProtocol
             var resp = ch.ReadTimeout(800);
             if (resp != null && TryParseBattery(spec, resp))
             {
-                Native.ConsoleHelper.WriteLine($"[hc] 链路就绪后读到 level={resp[5]}（等链第{w + 1}轮）");
+                Native.ConsoleHelper.WriteDebug($"[hc] 链路就绪后读到 level={resp[5]}（等链第{w + 1}轮）");
                 return BatteryOf(spec, resp, fromLinkWait: true);
             }
         }

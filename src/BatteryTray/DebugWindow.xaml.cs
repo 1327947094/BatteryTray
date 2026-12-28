@@ -30,9 +30,10 @@ public sealed partial class DebugWindow : Window
 
     public void AllowCloseOnExit() => _allowClose = true;
 
-    /// <summary>电池刷新结果（追加到日志一行）。</summary>
+    /// <summary>电池刷新结果（追加到日志一行）；隐藏时跳过，重新显示时由 App 补投最新一轮。</summary>
     public void OnBatteryUpdate(IReadOnlyList<BatteryReading> readings)
     {
+        if (!AppWindow.IsVisible) return;
         foreach (var r in readings)
             Log($"[电量] {r.DisplayName}: {r.PercentText} ({r.Source})");
     }

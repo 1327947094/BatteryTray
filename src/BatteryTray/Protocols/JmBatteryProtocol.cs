@@ -40,9 +40,13 @@ public sealed class JmBatteryProtocol : IProtocol
     }
 
     public BatteryReading? TryRead(DeviceSpec spec, HidInterfaceInfo iface)
+        => TryRead(spec, iface, Array.Empty<HidInterfaceInfo>());
+
+    public BatteryReading? TryRead(
+        DeviceSpec spec, HidInterfaceInfo iface, IReadOnlyList<HidInterfaceInfo> allInterfaces)
     {
-        // 回复通道：FF01 / in17（同设备的另一个集合）
-        var ff01 = HidEnumerator.EnumerateAll().FirstOrDefault(i =>
+        // 回复通道：FF01 / in17（同设备的另一个集合），复用本轮接口列表，不再二次枚举
+        var ff01 = allInterfaces.FirstOrDefault(i =>
             i.VendorId == iface.VendorId && i.ProductId == iface.ProductId &&
             i.UsagePage == 0xFF01 && i.InputReportByteLength >= 17);
         if (ff01 == null)
@@ -62,20 +66,20 @@ public sealed class JmBatteryProtocol : IProtocol
             needRead: true, needWrite: false);
         if (!readCh.CanRead) return null;
 
-        // 1) 先检活（cmd 0x03），失败也继续试电量
-        Send(fh, 0x03);
+        // 1) 先检活（cmd 0x03）；Send 失败说明通道不可用，中止本轮
+        if (!Send(fh, 0x03)) return null;
         _ = ReadMatch(readCh, 0x03, 400);
 
         // 2) 电量（cmd 0x04），最多3轮
         for (int attempt = 0; attempt < 3; attempt++)
         {
-            Send(fh, 0x04);
+            if (!Send(fh, 0x04)) return null;
             byte[]? resp = ReadMatch(readCh, 0x04, 600);
             if (resp == null) continue;
 
             int level = resp[6];
             int status = resp[7];
-            Native.ConsoleHelper.WriteLine($"[jm] battery resp={Convert.ToHexString(resp)} level={level} status={status}");
+            Native.ConsoleHelper.WriteDebug($"[jm] battery resp={Convert.ToHexString(resp)} level={level} status={status}");
             if (level <= 100)
             {
                 return new BatteryReading
@@ -101,11 +105,12 @@ public sealed class JmBatteryProtocol : IProtocol
         _ => ChargeState.Unknown,
     };
 
-    private static void Send(Microsoft.Win32.SafeHandles.SafeFileHandle fh, byte cmd)
+    private static bool Send(Microsoft.Win32.SafeHandles.SafeFileHandle fh, byte cmd)
     {
         var frame = BuildFrame(cmd);
-        if (!HidNative.HidD_SetFeature(fh, frame, 17))
-            Native.ConsoleHelper.WriteLine($"[jm] SetFeature(cmd={cmd:X2}) 失败");
+        if (HidNative.HidD_SetFeature(fh, frame, 17)) return true;
+        Native.ConsoleHelper.WriteLine($"[jm] SetFeature(cmd={cmd:X2}) 失败");
+        return false;
     }
 
     /// <summary>读 FF01 直到出现 payload[0]==cmd 的帧（官方 GetReport 语义，≤6×20ms 起步，这里放宽）。</summary>
@@ -116,14 +121,18 @@ public sealed class JmBatteryProtocol : IProtocol
         {
             var resp = ch.ReadTimeout(150);
             if (resp == null) continue;
-            if (resp.Length < 8) continue;
+            if (resp.Length < 17) continue;
+            if (resp[0] != 0x08) continue; // ReportId
             if (resp[1] != cmd) continue; // [0]=input report id，[1]=cmd 回显
-            // 校验和（宽松）：末字节 = (0x55 - Σ[0..15]) & 0xFF
+            // 校验和：末字节 = (0x55 - Σ[0..15]) & 0xFF；不符丢弃该帧继续等
             int sum = 0;
-            for (int i = 0; i < Math.Min(16, resp.Length); i++) sum += resp[i];
+            for (int i = 0; i < 16; i++) sum += resp[i];
             byte ck = (byte)((0x155 - sum) & 0xFF);
-            if (resp.Length >= 17 && resp[16] != ck)
-                Native.ConsoleHelper.WriteLine($"[jm] 校验和不匹配 {resp[16]:X2}!={ck:X2}（仍尝试使用）");
+            if (resp[16] != ck)
+            {
+                Native.ConsoleHelper.WriteLine($"[jm] 校验和不匹配 {resp[16]:X2}!={ck:X2}，丢弃该帧");
+                continue;
+            }
             return resp;
         }
         return null;

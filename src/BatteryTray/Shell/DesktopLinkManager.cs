@@ -3,15 +3,26 @@ using BatteryTray.Native;
 namespace BatteryTray.Shell;
 
 /// <summary>
-/// 桌面入口（只放链接，不复制文件）：
-/// 目录 → 项目目录（真符号链接 → junction 兜底）；文件 → 启动程序（符号链接 → 硬链接 → .lnk 兜底）。
+/// 桌面入口（只放链接，不复制文件），默认关闭：
+/// 仅当环境变量 BATTERYTRAY_DESKTOP_LINKS=1 时才在桌面放链接；
+/// 目录链接目标由 BATTERYTRAY_LINK_DIR 指定（未设则只做桌面 exe 链接），
+/// 链接名取目标目录名。文件 → 启动程序（符号链接 → 硬链接 → .lnk 兜底）。
 /// </summary>
 public static class DesktopLinkManager
 {
-    /// <summary>项目目录（编译期烙进程序，供目录链接指向）。</summary>
-    public const string ProjectDir = @"D:\workProject\2.4G";
+    private static string? LinkDir =>
+        Environment.GetEnvironmentVariable("BATTERYTRAY_LINK_DIR") is { Length: > 0 } d ? d : null;
 
-    public static string DirLinkPath => Path.Combine(GetDesktop(), "2.4G项目");
+    public static string DirLinkPath
+    {
+        get
+        {
+            string name = LinkDir is { } d
+                ? Path.GetFileName(Path.TrimEndingDirectorySeparator(d))
+                : "";
+            return Path.Combine(GetDesktop(), name.Length > 0 ? name : "BatteryTrayLink");
+        }
+    }
 
     public static string FileLinkPath
     {
@@ -25,15 +36,20 @@ public static class DesktopLinkManager
     private static string GetDesktop()
         => Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
 
-    /// <summary>幂等：缺失则创建；存在但目标不对则重建。不删任何非链接文件。</summary>
+    /// <summary>幂等：缺失则创建；存在但目标不对则重建。不删任何非链接文件。
+    /// 未设置 BATTERYTRAY_DESKTOP_LINKS=1 时直接返回，不往桌面放任何东西。</summary>
     public static void EnsureLinks()
     {
+        if (Environment.GetEnvironmentVariable("BATTERYTRAY_DESKTOP_LINKS") != "1") return;
         try
         {
             Native.ConsoleHelper.WriteLine($"[links] desktop={GetDesktop()}");
-            // 1) 目录链接 → 项目目录
-            bool dirOk = EnsureDirLink(DirLinkPath, ProjectDir);
-            Native.ConsoleHelper.WriteLine($"[links] dir link {DirLinkPath} => {dirOk}");
+            // 1) 目录链接 → BATTERYTRAY_LINK_DIR（未设则跳过）
+            if (LinkDir is { } linkDir)
+            {
+                bool dirOk = EnsureDirLink(DirLinkPath, linkDir);
+                Native.ConsoleHelper.WriteLine($"[links] dir link {DirLinkPath} => {dirOk}");
+            }
             // 2) 文件链接 → 启动程序
             string? exe = AutostartManager.ExePath;
             if (exe != null && File.Exists(exe))

@@ -114,4 +114,8 @@ public static class User32Native
 
     [DllImport("user32.dll")]
     public static extern uint GetDpiForWindow(IntPtr hwnd);
+
+    /// <summary>注册系统广播消息（如 "TaskbarCreated"：Explorer 重启后托盘图标需重加）。</summary>
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern uint RegisterWindowMessageW(string lpString);
 }

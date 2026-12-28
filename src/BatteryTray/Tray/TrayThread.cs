@@ -27,7 +27,11 @@ public sealed class TrayThread
     private User32Native.WndProc? _wndProcDelegate;
     private IntPtr _icon;               // 当前 HICON（系统已拷贝，本地用于销毁）
     private bool _iconAdded;
+    private string? _lastIconKey;       // 上次成功绘制的图标键，未变化跳过重绘
+    private static readonly uint TaskbarCreatedMsg =
+        User32Native.RegisterWindowMessageW("TaskbarCreated");
     private int _displayIndex;          // 轮播索引
+    private bool _startupRefreshPending = true; // 首轮 WM_APP_REFRESH 按启动长等待，其后按手动
     private User32Native.POINT _clickPoint;
 
     private const uint WM_TRAY_CALLBACK = 0x8411;
@@ -153,10 +157,20 @@ public sealed class TrayThread
 
     private IntPtr WndProcCore(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
     {
+        // Explorer 重启：托盘图标已被系统清除，强制重加（绕过未变化跳过）
+        if (TaskbarCreatedMsg != 0 && msg == TaskbarCreatedMsg)
+        {
+            _iconAdded = false;
+            _lastIconKey = null;
+            UpdateIcon(force: true);
+            return IntPtr.Zero;
+        }
         switch (msg)
         {
             case (uint)TrayMessages.WM_APP_REFRESH:
-                KickRefresh();
+                // 首轮是启动刷新（长等待等耳机链路），其后是用户手动刷新（同样长等待、不受退避限制）
+                KickRefresh(_startupRefreshPending ? RefreshReason.Startup : RefreshReason.Manual);
+                _startupRefreshPending = false;
                 return IntPtr.Zero;
 
             case (uint)TrayMessages.WM_APP_SET_INTERVAL:
@@ -172,7 +186,7 @@ public sealed class TrayThread
                 switch (wParam.ToInt64())
                 {
                     case TrayMessages.TIMER_ID:
-                        KickRefresh();
+                        KickRefresh(RefreshReason.Timed);
                         break;
                     case ROTATE_TIMER_ID:
                         _displayIndex++;
@@ -262,14 +276,14 @@ public sealed class TrayThread
         return User32Native.DefWindowProcW(hWnd, msg, wParam, lParam);
     }
 
-    private void KickRefresh()
+    private void KickRefresh(RefreshReason reason)
     {
         if (_stopping) return;
         Task.Run(() =>
         {
             try
             {
-                var readings = BatteryService.RefreshSync();
+                var readings = BatteryService.RefreshSync(reason);
                 var disp = _uiDispatcher;
                 disp?.TryEnqueue(() =>
                 {
@@ -292,7 +306,7 @@ public sealed class TrayThread
 
     // ---------------- 图标（单图标 + 轮播） ----------------
 
-    private void UpdateIcon()
+    private void UpdateIcon(bool force = false)
     {
         if (_hwnd == IntPtr.Zero || _stopping) return;
 
@@ -317,12 +331,17 @@ public sealed class TrayThread
 
         int dpi = (int)User32Native.GetDpiForWindow(_hwnd);
         int px = Math.Max(48, (int)Math.Round(48.0 * dpi / 96.0)); // 图标再大一点（底稿48）
-        var glyph = AssetStore.TryGetGlyph(AssetStore.GlyphFile(glyphKey));
-        IntPtr hIcon = TrayArt.DrawDeviceIcon(cur?.Percent, cur?.Charge ?? ChargeState.Unknown, glyph, px);
-        if (hIcon == IntPtr.Zero) return;
 
         // tooltip：所有设备电量一览（≤127 字符）
         string tip = BuildFullTooltip(readings);
+
+        // 键未变化且图标已在托盘 → 跳过重绘与 NIM_MODIFY
+        string iconKey = $"{glyphKey}|{cur?.Percent}|{cur?.Charge}|{px}|{tip}";
+        if (!force && _iconAdded && iconKey == _lastIconKey) return;
+
+        var glyph = AssetStore.TryGetGlyph(AssetStore.GlyphFile(glyphKey));
+        IntPtr hIcon = TrayArt.DrawDeviceIcon(cur?.Percent, cur?.Charge ?? ChargeState.Unknown, glyph, px);
+        if (hIcon == IntPtr.Zero) return;
 
         var data = new ShellNative.NOTIFYICONDATAW
         {
@@ -344,7 +363,10 @@ public sealed class TrayThread
             int addErr = added ? 0 : Marshal.GetLastWin32Error();
             Native.ConsoleHelper.WriteLine($"[tray] NIM_ADD={added} err={addErr} uID={U_ID} hwnd=0x{_hwnd.ToInt64():X}");
             _iconAdded = added;
+            ok = added;
         }
+        // 只有成功才记键；添加/修改失败时清键，下次 UpdateIcon 强制重试
+        _lastIconKey = ok ? iconKey : null;
 
         // 本地旧句柄销毁（系统已拷贝）
         if (_icon != IntPtr.Zero) TrayArt.Destroy(_icon);
@@ -425,6 +447,7 @@ public sealed class TrayThread
             };
             ShellNative.Shell_NotifyIconW(ShellNative.NIM_DELETE, ref data);
             _iconAdded = false;
+            _lastIconKey = null;
         }
         if (_icon != IntPtr.Zero)
         {

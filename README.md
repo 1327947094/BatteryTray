@@ -9,6 +9,7 @@ Windows 系统托盘小工具：定时读取 2.4G 无线鼠标、键盘、耳机
 - **设备电量**：托盘常驻，主界面以卡片展示设备电量与充电状态，托盘图标显示当前电量
 - **多协议读取**：按设备依次尝试标准 HID 电量与厂商协议，读取失败时给出提示
 - **低电量提醒**：低于阈值（默认 15%）时提醒；充电中不提醒；同一设备默认 24 小时提醒一次（间隔设为 0 表示每次都提醒）
+- **耳机防电音**：定时刷新对耳机只做单次短探测，连续失败后按 1→2→4→5 分钟退避，不再用长重试链挤占 dongle 的音频链路；手动刷新与启动仍走长等待，手动刷新不受退避限制
 - **设置**：刷新间隔、开机自启、低电量阈值与提醒间隔均可在主界面调整
 - **调试工具**：内置 HID 调试窗口，可转储 Feature、监听 Input、探测 Report、手动标定电量解析方式
 
@@ -42,11 +43,23 @@ dotnet build src/BatteryTray/BatteryTray.csproj -c Release -r win-x64 -p:Platfor
 
 生成产物位于 `src/BatteryTray/bin/x64/Release/` 下。
 
+发布单文件自包含版（win-x64）：
+
+```powershell
+dotnet publish src/BatteryTray/BatteryTray.csproj -p:PublishProfile=win-x64
+```
+
+发布配置在 `src/BatteryTray/Properties/PublishProfiles/win-x64.pubxml`（SelfContained + PublishSingleFile）。已开启 `EnableCompressionInSingleFile` 压缩以减小体积，代价是首次启动解压更慢、内存占用略高；介意的话在 pubxml 里关掉。
+
 ## 使用
 
 启动 `BatteryTray.exe` 后常驻系统托盘，点击托盘图标打开电量面板，主界面可调整刷新间隔、低电量提醒和开机自启。
 
 运行数据默认写在 exe 所在目录：`settings.json` 保存设置与标定，`runtime.log` 记录运行日志（超过 512KB 轮转为 `runtime.log.old`）。目录不可写时回落到 `%LOCALAPPDATA%\BatteryTray\`。这些是本机运行数据，已在 `.gitignore` 中排除。
+
+注意：`settings.json` 里的手动标定可以指定要写入设备的 HID 请求帧（RequestHex），请只使用自己信任的 settings.json，不要直接套用他人提供的配置文件。
+
+桌面链接默认不创建；如需启动时在桌面放 exe 链接，设置环境变量 `BATTERYTRAY_DESKTOP_LINKS=1`，另可设置 `BATTERYTRAY_LINK_DIR=<目录>` 额外在桌面放一个指向该目录的链接（链接名取目录名，未设则只放 exe 链接）。
 
 ## 命令行参数
 

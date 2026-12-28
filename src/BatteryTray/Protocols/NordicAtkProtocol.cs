@@ -6,7 +6,7 @@ namespace BatteryTray.Protocols;
 /// ATK / VXE 鼠标（Nordic 方案）：
 /// usage page 0xFF05，输入/输出 64 字节，Report ID 0x08，无 Feature。
 /// 请求：08 7D 72 02 00 01 07 01 00…（共 64）
-/// 校验：resp[1]==0x72 且 resp[5]==0x07，电量 = resp[7]。
+/// 校验：帧头 resp[0]==0x08（Report ID）、resp[1]==0x72 且 resp[5]==0x07，电量 = resp[7]。
 /// </summary>
 public sealed class NordicAtkProtocol : IProtocol
 {
@@ -44,7 +44,7 @@ public sealed class NordicAtkProtocol : IProtocol
 
             byte[]? resp = ch.ReadTimeout(spec.RequestTimeoutMs);
             if (resp == null || resp.Length < 8) continue;
-            if (resp[1] == 0x72 && resp[5] == 0x07)
+            if (resp[0] == 0x08 && resp[1] == 0x72 && resp[5] == 0x07)
             {
                 int pct = resp[7];
                 if (pct > 100) continue;

@@ -36,10 +36,9 @@ public sealed class DareuTgProtocol : IProtocol
         }
 
         // 通道预检：dongle 连接状态（CLASS_DEVICE + 0xA0）——只用于日志，验证 feature 通道活性
-        Send(h, 0x00, 0x07, 0x00, 0xA0);
-        var st = PollOnce(h, 0x00, 0xA0, 300);
+        var st = Send(h, 0x00, 0x07, 0x00, 0xA0) ? PollOnce(h, 0x00, 0x00, 0xA0, 300) : null;
         if (st != null)
-            Native.ConsoleHelper.WriteLine($"[tg-kbd] dongle状态 {Convert.ToHexString(st.AsSpan(0, 16))} connectCount={st[7]}");
+            Native.ConsoleHelper.WriteDebug($"[tg-kbd] dongle状态 {Convert.ToHexString(st.AsSpan(0, 16))} connectCount={st[7]}");
         else
             Native.ConsoleHelper.WriteLine("[tg-kbd] dongle状态查询无回（feature 通道疑不响应）");
 
@@ -50,20 +49,23 @@ public sealed class DareuTgProtocol : IProtocol
         {
             foreach (byte targetId in targetIds)
             {
-                Send(h, targetId, 0x03, ClassPower, GetCmd);
-                var resp = PollOnce(h, ClassPower, GetCmd, 350);
+                if (!Send(h, targetId, 0x03, ClassPower, GetCmd)) continue; // Send 失败跳过本槽
+                var resp = PollOnce(h, targetId, ClassPower, GetCmd, 350);
                 if (resp == null) continue;
 
                 int status = resp[1 + 6 + 0];
                 int level = resp[1 + 6 + 1];
-                Native.ConsoleHelper.WriteLine($"[tg-kbd] ready tid={targetId:X2} status={status} level={level}");
-                if (level <= 100)
+                int maxLevel = resp[1 + 6 + 2];
+                Native.ConsoleHelper.WriteDebug($"[tg-kbd] ready tid={targetId:X2} status={status} level={level} max={maxLevel}");
+                // MaxLevel 异常（0 或 level 超过 max）拒绝该帧；否则按 MaxLevel 缩放到百分比
+                if (maxLevel > 0 && level <= maxLevel)
                 {
+                    int percent = (int)Math.Round(level * 100.0 / maxLevel);
                     return new BatteryReading
                     {
                         Key = spec.Key,
                         DisplayName = spec.DisplayName,
-                        Percent = level,
+                        Percent = percent,
                         Source = Name,
                         Charge = JmBatteryProtocol.MapStatus(status),
                         UpdatedAt = DateTimeOffset.Now,
@@ -75,7 +77,7 @@ public sealed class DareuTgProtocol : IProtocol
         return null;
     }
 
-    private static void Send(Microsoft.Win32.SafeHandles.SafeFileHandle h, byte targetId, byte size, byte cls, byte cmd)
+    private static bool Send(Microsoft.Win32.SafeHandles.SafeFileHandle h, byte targetId, byte size, byte cls, byte cmd)
     {
         var req = new byte[65];
         req[0] = 0x00;     // ReportId（2.4G/有线 = 0x00）
@@ -84,13 +86,16 @@ public sealed class DareuTgProtocol : IProtocol
         req[3] = cls;      // HDR_CLASS
         req[4] = cmd;      // HDR_COMMAND
         req[5] = 0x00;     // HDR_PROFILE
-        if (!HidNative.HidD_SetFeature(h, req, 65))
+        bool ok = HidNative.HidD_SetFeature(h, req, 65);
+        if (!ok)
             Native.ConsoleHelper.WriteLine($"[tg-kbd] SetFeature失败 tid={targetId:X2} err={Marshal.GetLastWin32Error()}");
         Thread.Sleep(50); // js：dongle 场景先等 50ms
+        return ok;
     }
 
-    /// <summary>轮询 GetFeature：(status&0xF)==0x02 且 class/cmd 回显匹配才算就绪。</summary>
-    private static byte[]? PollOnce(Microsoft.Win32.SafeHandles.SafeFileHandle h, byte wantClass, byte wantCmd, int timeoutMs)
+    /// <summary>轮询 GetFeature：(status&0xF)==0x02、class/cmd 回显匹配、
+    /// 且 HDR_STATUS 高半字节回显 TargetId（低半字节为状态）才算就绪。</summary>
+    private static byte[]? PollOnce(Microsoft.Win32.SafeHandles.SafeFileHandle h, byte wantTargetId, byte wantClass, byte wantCmd, int timeoutMs)
     {
         var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
         do
@@ -100,7 +105,8 @@ public sealed class DareuTgProtocol : IProtocol
             if (HidNative.HidD_GetFeature(h, resp, 65))
             {
                 int status = resp[1];
-                if ((status & 0x0F) == 0x02 && resp[3] == wantClass && resp[4] == wantCmd)
+                if ((status & 0x0F) == 0x02 && (status & 0xF0) == (wantTargetId & 0xF0)
+                    && resp[3] == wantClass && resp[4] == wantCmd)
                     return resp;
             }
             Thread.Sleep(10);

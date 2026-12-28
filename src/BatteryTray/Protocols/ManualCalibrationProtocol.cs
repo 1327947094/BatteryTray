@@ -27,8 +27,21 @@ public sealed class ManualCalibrationProtocol : IProtocol
             ch.WriteTimeout(frame, 300);
 
         int timeout = cal.TimeoutMs > 0 ? cal.TimeoutMs : Math.Max(spec.RequestTimeoutMs, 600);
-        byte[]? report = ch.ReadTimeout(timeout);
-        if (report == null || cal.ByteIndex >= report.Length) return null;
+        // 循环读到 ReportId 匹配的帧或超时，避免拿无关输入报告的字节当电量
+        byte[]? report = null;
+        var deadline = DateTime.UtcNow.AddMilliseconds(timeout);
+        while (DateTime.UtcNow < deadline)
+        {
+            int remain = (int)Math.Max(1, (deadline - DateTime.UtcNow).TotalMilliseconds);
+            var frame = ch.ReadTimeout(remain);
+            if (frame == null) break;
+            if (frame.Length > cal.ByteIndex && frame[0] == (byte)cal.ReportId)
+            {
+                report = frame;
+                break;
+            }
+        }
+        if (report == null) return null;
 
         double raw = report[cal.ByteIndex];
         double scaled = raw * cal.Multiplier + cal.Offset;

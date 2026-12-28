@@ -63,6 +63,7 @@ public sealed partial class MainWindow : Window
     public void ActivateAndForeground()
     {
         try { AppWindow.Show(); } catch { }
+        Render(BatteryService.Last); // 显示时立即用最新数据渲染（隐藏期间跳过了重建）
         Activate();
         Native.WindowHelper.BringToFront(this);
     }
@@ -71,6 +72,7 @@ public sealed partial class MainWindow : Window
 
     public void Render(IReadOnlyList<BatteryReading> readings)
     {
+        if (!AppWindow.IsVisible) return; // 隐藏时跳过整树重建，显示路径会补渲染
         // 有结果 → 卡片；无结果（首读）→ loading
         bool has = readings.Count > 0;
         LoadingPanel.Visibility = has ? Visibility.Collapsed : Visibility.Visible;

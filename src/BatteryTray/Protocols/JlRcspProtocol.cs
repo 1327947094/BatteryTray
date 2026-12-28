@@ -59,7 +59,7 @@ public sealed class JlRcspProtocol : IProtocol
             byte[]? resp = ch.ReadTimeout(spec.RequestTimeoutMs);
             if (resp == null) continue;
 
-            var tlvs = TryParseResponse(resp, out string? err);
+            var tlvs = TryParseResponse(resp, seq, out string? err);
             if (tlvs == null)
             {
                 Native.ConsoleHelper.WriteLine($"JL_RCSP 回复无效（{err}），len={resp.Length} hex={Convert.ToHexString(resp.AsSpan(0, Math.Min(24, resp.Length)))}");
@@ -85,12 +85,21 @@ public sealed class JlRcspProtocol : IProtocol
         return null;
     }
 
-    /// <summary>解析回复：校验帧头/CRC，返回 TLV 字典（type → value）。</summary>
+    /// <summary>解析回复：校验帧头/seq 回显/CRC，返回 TLV 字典（type → value）。
+    /// 注：回复 type 字节（帧[3]）的期望值源码注释未给出，不猜测校验。</summary>
     public static Dictionary<byte, byte[]>? TryParseResponse(byte[] resp, out string? error)
+        => TryParseResponse(resp, null, out error);
+
+    public static Dictionary<byte, byte[]>? TryParseResponse(byte[] resp, int? expectedSeq, out string? error)
     {
         error = null;
         if (resp.Length < 12) { error = "too short"; return null; }
         if (resp[0] != 0x00 || resp[1] != 0xFE) { error = "magic"; return null; }
+        if (expectedSeq != null && resp[2] != (byte)(expectedSeq.Value & 0xFF))
+        {
+            error = $"seq {resp[2]:X2}!={(expectedSeq.Value & 0xFF):X2}";
+            return null;
+        }
 
         int len = resp[8] | (resp[9] << 8);
         if (len < 0 || 11 + len >= resp.Length) { error = "bad len"; return null; }
@@ -107,11 +116,13 @@ public sealed class JlRcspProtocol : IProtocol
         var map = new Dictionary<byte, byte[]>();
         int off = 10;
         int end = 10 + len;
-        while (off + 2 <= end)
+        while (off < end)
         {
+            // TLV 截断（头或值越界）整帧拒绝，不返回半截结果
+            if (off + 2 > end) { error = "tlv truncated"; return null; }
             byte type = resp[off];
             byte vlen = resp[off + 1];
-            if (off + 2 + vlen > end) break;
+            if (off + 2 + vlen > end) { error = "tlv truncated"; return null; }
             var value = new byte[vlen];
             Array.Copy(resp, off + 2, value, 0, vlen);
             map[type] = value;

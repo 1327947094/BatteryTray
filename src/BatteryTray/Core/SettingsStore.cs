@@ -101,10 +101,25 @@ public static class SettingsStore
                 if (File.Exists(FilePath))
                 {
                     var s = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(FilePath), JsonOpts);
-                    if (s != null) { _cache = s; return _cache; }
+                    if (s != null) { Normalize(s); _cache = s; return _cache; }
+                    throw new JsonException("settings.json 内容为空对象");
                 }
             }
-            catch { /* 损坏 → 默认值 */ }
+            catch (Exception ex)
+            {
+                // 损坏 → 先备份原文件再用默认值，避免静默丢掉用户标定/设置
+                try
+                {
+                    if (File.Exists(FilePath))
+                    {
+                        string bad = FilePath + ".bad-" + DateTime.Now.ToString("yyyyMMddHHmmss");
+                        if (File.Exists(bad)) bad += "-" + Guid.NewGuid().ToString("N")[..8];
+                        File.Copy(FilePath, bad);
+                        RuntimeLog.Write($"[设置] settings.json 损坏（{ex.GetType().Name}: {ex.Message}），已备份为 {Path.GetFileName(bad)}，改用默认值");
+                    }
+                }
+                catch { /* 备份失败也要继续用默认值 */ }
+            }
             _cache = new AppSettings();
             return _cache;
         }
@@ -114,6 +129,7 @@ public static class SettingsStore
     {
         lock (Gate)
         {
+            Normalize(settings);
             _cache = settings;
             try
             {
@@ -138,27 +154,61 @@ public static class SettingsStore
     private static void SaveCore(string path, AppSettings settings)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        string tmp = path + ".tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(settings, JsonOpts));
-        File.Move(tmp, path, overwrite: true);
+        // 唯一 tmp 名：多实例/并发保存不互相踩踏；Move 覆盖保持原子写
+        string tmp = path + ".tmp." + Guid.NewGuid().ToString("N");
+        try
+        {
+            File.WriteAllText(tmp, JsonSerializer.Serialize(settings, JsonOpts));
+            File.Move(tmp, path, overwrite: true);
+        }
+        finally
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+        }
+    }
+
+    /// <summary>Load/Save 后统一钳制：手改/损坏的数值不进运行时逻辑。格式保持兼容。</summary>
+    private static void Normalize(AppSettings s)
+    {
+        s.Calibrations ??= new List<CalibrationEntry>();
+        s.Calibrations.RemoveAll(c => c == null);
+        s.LowBatteryLastAlert ??= new Dictionary<string, DateTimeOffset>();
+        s.IntervalSeconds = Math.Clamp(s.IntervalSeconds, 30, 1800);
+        s.LowBatteryPercent = Math.Clamp(s.LowBatteryPercent, 1, 100);
+        if (!double.IsFinite(s.LowBatteryIntervalHours)) s.LowBatteryIntervalHours = 24;
+        s.LowBatteryIntervalHours = Math.Clamp(s.LowBatteryIntervalHours, 0, 720);
+        foreach (var c in s.Calibrations)
+        {
+            c.ReportId = Math.Clamp(c.ReportId, 0, 255);
+            c.ByteIndex = Math.Clamp(c.ByteIndex, 0, 1024);
+            c.TimeoutMs = Math.Clamp(c.TimeoutMs, 0, 10000); // 0=走协议默认超时
+            if (!double.IsFinite(c.Multiplier)) c.Multiplier = 1;
+            if (!double.IsFinite(c.Offset)) c.Offset = 0;
+        }
     }
 
     public static void InvalidateCache() { lock (Gate) _cache = null; }
 
     public static CalibrationEntry? FindCalibration(ushort vid, ushort pid)
     {
-        var s = Load();
-        foreach (var c in s.Calibrations)
-            if (c.Vid == vid && c.Pid == pid) return c;
-        return null;
+        lock (Gate)
+        {
+            var s = Load();
+            foreach (var c in s.Calibrations)
+                if (c.Vid == vid && c.Pid == pid) return c;
+            return null;
+        }
     }
 
     public static void UpsertCalibration(CalibrationEntry entry)
     {
-        var s = Load();
-        s.Calibrations.RemoveAll(c => c.Vid == entry.Vid && c.Pid == entry.Pid);
-        s.Calibrations.Add(entry);
-        Save(s);
+        lock (Gate)
+        {
+            var s = Load();
+            s.Calibrations.RemoveAll(c => c.Vid == entry.Vid && c.Pid == entry.Pid);
+            s.Calibrations.Add(entry);
+            Save(s);
+        }
     }
 
     public static int IntervalMs()

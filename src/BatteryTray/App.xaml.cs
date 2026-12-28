@@ -97,6 +97,7 @@ public sealed partial class App : Application
             DebugWindow.Closed += (_, _) => DebugWindow = null;
         }
         try { DebugWindow.AppWindow.Show(); } catch { }
+        DebugWindow.OnBatteryUpdate(Core.BatteryService.Last); // 显示时立即补最新数据
         DebugWindow.Activate();
         Native.WindowHelper.BringToFront(DebugWindow);
     }

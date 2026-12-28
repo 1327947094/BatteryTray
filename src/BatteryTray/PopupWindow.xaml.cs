@@ -92,7 +92,7 @@ public sealed partial class PopupWindow : Window
     {
         _wasActive = false;
         _shownAt = DateTime.UtcNow;
-        Render(BatteryService.Last);
+        Render(BatteryService.Last, force: true);
 
         // Render 已按 DIP→物理 定好窗口尺寸（物理像素）
         var sz = AppWindow.Size;
@@ -135,7 +135,7 @@ public sealed partial class PopupWindow : Window
         // 二次校准：布局/字体稳定后再按实测内容高度收一次
         DispatcherQueue.TryEnqueue(() =>
         {
-            try { Render(BatteryService.Last); } catch { }
+            try { Render(BatteryService.Last, force: true); } catch { }
         });
     }
 
@@ -144,7 +144,7 @@ public sealed partial class PopupWindow : Window
     {
         _wasActive = false;
         _shownAt = DateTime.UtcNow;
-        Render(BatteryService.Last);
+        Render(BatteryService.Last, force: true);
 
         var sz = AppWindow.Size;
         int w = sz.Width, h = sz.Height;
@@ -217,15 +217,16 @@ public sealed partial class PopupWindow : Window
         {
             desired = FallbackHeight(deviceCount);
         }
-        Native.ConsoleHelper.WriteLine($"[popup] measure header={headerH} list={listH} desired={desired} cap={capDip} scroll={desired > capDip}");
+        Native.ConsoleHelper.WriteDebug($"[popup] measure header={headerH} list={listH} desired={desired} cap={capDip} scroll={desired > capDip}");
 
         if (desired <= capDip) return (desired, false);
         return (capDip, true);
     }
 
     /// <summary>重建设备行（托盘刷新回调会带上最新 readings），并按实测内容调整窗口高度。</summary>
-    public void Render(IReadOnlyList<BatteryReading> readings)
+    public void Render(IReadOnlyList<BatteryReading> readings, bool force = false)
     {
+        if (!force && !AppWindow.IsVisible) return; // 隐藏时跳过整树重建，Show* 路径 force 渲染
         RowsPanel.Children.Clear();
         for (int i = 0; i < readings.Count; i++)
         {

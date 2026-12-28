@@ -27,10 +27,9 @@ public static class TrayArt
 
     public static IntPtr DrawDeviceIcon(int? percent, ChargeState charge, AssetStore.Glyph? glyph, int px)
     {
+        px = Math.Max(32, px);
         uint[] pixels = RenderPixels(percent, charge, glyph, px);
-        var bmp = new PixelBuf(px);
-        Array.Copy(pixels, bmp.Px, pixels.Length);
-        return CreateIcon(bmp, px);
+        return CreateIcon(pixels, px); // 直接用渲染缓冲，不再整表复制
     }
 
     /// <summary>渲染像素（ARGB，straight alpha）——预览与绘制共用。</summary>
@@ -262,7 +261,7 @@ public static class TrayArt
     [DllImport("user32.dll")]
     private static extern int ReleaseDC(IntPtr hwnd, IntPtr hdc);
 
-    private static IntPtr CreateIcon(PixelBuf buf, int px)
+    private static IntPtr CreateIcon(uint[] pixels, int px)
     {
         IntPtr hdcScreen = GetDC(IntPtr.Zero);
         IntPtr hdcMem = CreateCompatibleDC(hdcScreen);
@@ -282,7 +281,7 @@ public static class TrayArt
             unsafe
             {
                 var dst = (uint*)bits;
-                for (int i = 0; i < px * px; i++) dst[i] = buf.Px[i];
+                for (int i = 0; i < px * px; i++) dst[i] = pixels[i];
             }
 
             int stride = ((px + 31) / 32) * 4;

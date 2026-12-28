@@ -27,6 +27,9 @@ BundleArtifacts/
 runtime.log*
 *.log
 settings.json
+settings.json.tmp*
+settings.json.bad-*
+TestResults/
 
 # Tool state
 .mimocode/

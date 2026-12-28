@@ -118,4 +118,15 @@ public static class ConsoleHelper
         try { Console.WriteLine(text); Console.Out.Flush(); }
         catch { /* 控制台已失效时忽略 */ }
     }
+
+    /// <summary>
+    /// 高频诊断日志（原始帧、布局 measure、每轮成功读数）：只在 --debug 附着控制台时输出，
+    /// 不写 runtime.log，避免常驻运行时同步写盘放大延迟。
+    /// </summary>
+    public static void WriteDebug(string text)
+    {
+        if (!_attached) return;
+        try { Console.WriteLine(text); Console.Out.Flush(); }
+        catch { /* 控制台已失效时忽略 */ }
+    }
 }
