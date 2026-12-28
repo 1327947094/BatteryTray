@@ -43,13 +43,15 @@ dotnet build src/BatteryTray/BatteryTray.csproj -c Release -r win-x64 -p:Platfor
 
 生成产物位于 `src/BatteryTray/bin/x64/Release/` 下。
 
-发布单文件自包含版（win-x64）：
+发布自包含版（win-x64，多文件）：
 
 ```powershell
 dotnet publish src/BatteryTray/BatteryTray.csproj -p:PublishProfile=win-x64
 ```
 
-发布配置在 `src/BatteryTray/Properties/PublishProfiles/win-x64.pubxml`（SelfContained + PublishSingleFile）。已开启 `EnableCompressionInSingleFile` 压缩以减小体积，代价是首次启动解压更慢、内存占用略高；介意的话在 pubxml 里关掉。
+发布配置在 `src/BatteryTray/Properties/PublishProfiles/win-x64.pubxml`（SelfContained，`PublishSingleFile=false`）。发布目录里的 DLL 和资源文件需要与 `BatteryTray.exe` 放在一起，分发时请打包整个目录，不要只复制 exe。
+
+Windows App SDK 的单文件模式会在启动前把依赖解压到 `%TEMP%\.net`。部分安全软件会拦截这一步（或临时目录不可写），程序会在进入主逻辑前退出，看起来就是双击没反应。因此这里默认发布为多文件，运行时不依赖临时目录解压。
 
 ## 使用
 
