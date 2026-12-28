@@ -33,11 +33,11 @@ public sealed class ManualCalibrationProtocol : IProtocol
         while (DateTime.UtcNow < deadline)
         {
             int remain = (int)Math.Max(1, (deadline - DateTime.UtcNow).TotalMilliseconds);
-            var frame = ch.ReadTimeout(remain);
-            if (frame == null) break;
-            if (frame.Length > cal.ByteIndex && frame[0] == (byte)cal.ReportId)
+            var reply = ch.ReadTimeout(remain);
+            if (reply == null) break;
+            if (reply.Length > cal.ByteIndex && reply[0] == (byte)cal.ReportId)
             {
-                report = frame;
+                report = reply;
                 break;
             }
         }
