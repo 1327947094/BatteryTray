@@ -22,47 +22,49 @@ public static class LowBatteryMonitor
         var pending = new List<(BatteryReading Reading, int Threshold)>();
         try
         {
-            var s = SettingsStore.Load();
-            var now = DateTimeOffset.Now;
-            // 新鲜度阈值：刷新间隔的 2 倍 + 60s，下限 180s。
-            // 正常协议读数 UpdatedAt≈now、键盘推送 ≤45s，都在阈值内；
-            // 缓存回退（Source 带“（缓存）”）与推送旧值会被排除。
-            int intervalSec = Math.Clamp(s.IntervalSeconds, 30, 1800);
-            double freshSeconds = Math.Max(180, intervalSec * 2 + 60);
-
-            bool IsFresh(BatteryReading r)
+            SettingsStore.Update(s =>
             {
-                if (!r.Success || r.UpdatedAt == null) return false;
-                if (r.Source.EndsWith("（缓存）", StringComparison.Ordinal)) return false;
-                double age = (now - r.UpdatedAt.Value).TotalSeconds;
-                return age <= freshSeconds && age >= -300; // 容忍 5 分钟时钟偏差
-            }
+                var now = DateTimeOffset.Now;
+                // 新鲜度阈值：刷新间隔的 2 倍 + 60s，下限 180s。
+                // 正常协议读数 UpdatedAt≈now、键盘推送 ≤45s，都在阈值内；
+                // 缓存回退（Source 带“（缓存）”）与推送旧值会被排除。
+                int intervalSec = Math.Clamp(s.IntervalSeconds, 30, 1800);
+                double freshSeconds = Math.Max(180, intervalSec * 2 + 60);
 
-            bool dirty = false;
-            foreach (var r in readings)
-            {
-                if (!IsFresh(r) || r.Percent is null) continue;
+                bool IsFresh(BatteryReading r)
+                {
+                    if (!r.Success || r.UpdatedAt == null) return false;
+                    if (r.Source.EndsWith("（缓存）", StringComparison.Ordinal)) return false;
+                    double age = (now - r.UpdatedAt.Value).TotalSeconds;
+                    return age <= freshSeconds && age >= -300; // 容忍 5 分钟时钟偏差
+                }
 
-                bool bypass;
-                lock (Gate) bypass = StartupSeen.Add(r.Key); // 首个新鲜成功读数才消费豁免
+                bool dirty = false;
+                foreach (var r in readings)
+                {
+                    if (!IsFresh(r) || r.Percent is null) continue;
 
-                if (r.Percent.Value >= s.LowBatteryPercent) continue;
-                if (r.Charge is ChargeState.Charging or ChargeState.FastCharging) continue; // 正在充电不打扰
+                    bool bypass;
+                    lock (Gate) bypass = StartupSeen.Add(r.Key); // 首个新鲜成功读数才消费豁免
 
-                s.LowBatteryLastAlert.TryGetValue(r.Key, out var last);
-                bool due = bypass
-                           || s.LowBatteryIntervalHours <= 0
-                           || last == default
-                           || last > now // 未来时间（时钟回拨/手改）：按已到期处理
-                           || (now - last).TotalHours >= s.LowBatteryIntervalHours;
-                if (!due) continue;
+                    if (r.Percent.Value >= s.LowBatteryPercent) continue;
+                    if (r.Charge is ChargeState.Charging or ChargeState.FastCharging) continue; // 正在充电不打扰
 
-                s.LowBatteryLastAlert[r.Key] = now;
-                dirty = true;
-                pending.Add((r, s.LowBatteryPercent));
-            }
-            // 先落盘再逐个通知：订阅方异常/崩溃不丢“已提醒”记录，也互不影响
-            if (dirty) SettingsStore.Save(s);
+                    s.LowBatteryLastAlert.TryGetValue(r.Key, out var last);
+                    bool due = bypass
+                               || s.LowBatteryIntervalHours <= 0
+                               || last == default
+                               || last > now // 未来时间（时钟回拨/手改）：按已到期处理
+                               || (now - last).TotalHours >= s.LowBatteryIntervalHours;
+                    if (!due) continue;
+
+                    s.LowBatteryLastAlert[r.Key] = now;
+                    dirty = true;
+                    pending.Add((r, s.LowBatteryPercent));
+                }
+                // 先落盘再逐个通知：订阅方异常/崩溃不丢“已提醒”记录，也互不影响
+                return dirty;
+            });
         }
         catch (Exception ex)
         {

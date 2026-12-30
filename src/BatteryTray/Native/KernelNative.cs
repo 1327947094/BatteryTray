@@ -34,18 +34,18 @@ public static class KernelNative
         uint dwFlagsAndAttributes, IntPtr hTemplateFile);
 
     [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern bool ReadFile(
-        SafeFileHandle hFile, byte[] lpBuffer, uint nNumberOfBytesToRead,
-        out uint lpNumberOfBytesRead, ref System.Threading.NativeOverlapped lpOverlapped);
+    public static extern unsafe bool ReadFile(
+        SafeFileHandle hFile, byte* lpBuffer, uint nNumberOfBytesToRead,
+        out uint lpNumberOfBytesRead, System.Threading.NativeOverlapped* lpOverlapped);
 
     [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern bool WriteFile(
-        SafeFileHandle hFile, byte[] lpBuffer, uint nNumberOfBytesToWrite,
-        out uint lpNumberOfBytesWritten, ref System.Threading.NativeOverlapped lpOverlapped);
+    public static extern unsafe bool WriteFile(
+        SafeFileHandle hFile, byte* lpBuffer, uint nNumberOfBytesToWrite,
+        out uint lpNumberOfBytesWritten, System.Threading.NativeOverlapped* lpOverlapped);
 
     [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern bool GetOverlappedResult(
-        SafeFileHandle hFile, ref System.Threading.NativeOverlapped lpOverlapped,
+    public static extern unsafe bool GetOverlappedResult(
+        SafeFileHandle hFile, System.Threading.NativeOverlapped* lpOverlapped,
         out uint lpNumberOfBytesTransferred, bool bWait);
 
     [DllImport("kernel32.dll", SetLastError = true)]

@@ -6,13 +6,15 @@ namespace BatteryTray.Core;
 /// <summary>SetupAPI 枚举全部 HID 设备接口。</summary>
 public static class HidEnumerator
 {
-    private const uint ERROR_NO_MORE_ITEMS = 259;
+    private const int ERROR_NO_MORE_ITEMS = 259;
+    private const int ERROR_INSUFFICIENT_BUFFER = 122;
 
     /// <summary>全量枚举（含字符串，调试/--list-hid 用）。</summary>
     public static List<HidInterfaceInfo> EnumerateAll() => EnumerateAll(out _, out _, out _);
 
-    public static List<HidInterfaceInfo> EnumerateAll(out int interfaceCount, out int openedCount, out int lastError)
-        => EnumerateCore(null, includeStrings: true, out interfaceCount, out openedCount, out lastError);
+    public static List<HidInterfaceInfo> EnumerateAll(out int interfaceCount, out int openedCount, out int lastError,
+        Action<string, int>? onFailure = null)
+        => EnumerateCore(null, includeStrings: true, out interfaceCount, out openedCount, out lastError, onFailure);
 
     /// <summary>
     /// 正常电量路径：只保留目标 VID/PID 的接口，非目标设备不读 caps，
@@ -31,7 +33,8 @@ public static class HidEnumerator
 
     private static List<HidInterfaceInfo> EnumerateCore(
         Func<ushort, ushort, bool>? isTarget, bool includeStrings,
-        out int interfaceCount, out int openedCount, out int lastError)
+        out int interfaceCount, out int openedCount, out int lastError,
+        Action<string, int>? onFailure = null)
     {
         interfaceCount = 0;
         openedCount = 0;
@@ -46,8 +49,12 @@ public static class HidEnumerator
             return result;
         }
 
+        IntPtr detail = IntPtr.Zero;
         try
         {
+            // 枚举内复用详情缓冲区，较长路径按 SetupAPI 返回的字节数扩容。
+            uint capacity = 4096;
+            detail = Marshal.AllocHGlobal((int)capacity);
             var ifData = new SetupApiNative.SP_DEVICE_INTERFACE_DATA
             {
                 cbSize = (uint)Marshal.SizeOf<SetupApiNative.SP_DEVICE_INTERFACE_DATA>()
@@ -58,33 +65,41 @@ public static class HidEnumerator
                 ifData.cbSize = (uint)Marshal.SizeOf<SetupApiNative.SP_DEVICE_INTERFACE_DATA>();
                 if (!SetupApiNative.SetupDiEnumDeviceInterfaces(devInfo, IntPtr.Zero, ref hidGuid, index, ref ifData))
                 {
-                    lastError = Marshal.GetLastWin32Error();
-                    if (lastError == ERROR_NO_MORE_ITEMS) break;
+                    int error = Marshal.GetLastWin32Error();
+                    if (error == ERROR_NO_MORE_ITEMS) break;
+                    lastError = error;
+                    onFailure?.Invoke("枚举接口", error);
                     continue;
                 }
                 interfaceCount++;
 
-                // 详情缓冲：x64 下 cbSize=8，路径紧跟在偏移 4
-                IntPtr detail = Marshal.AllocHGlobal(4096);
-                try
+                Marshal.WriteInt32(detail, IntPtr.Size == 8 ? 8 : 6);
+                if (!SetupApiNative.SetupDiGetDeviceInterfaceDetailW(devInfo, ref ifData, detail, capacity, out uint required, IntPtr.Zero))
                 {
-                    Marshal.WriteInt32(detail, IntPtr.Size == 8 ? 8 : 6);
-                    if (!SetupApiNative.SetupDiGetDeviceInterfaceDetailW(devInfo, ref ifData, detail, 4096, out _, IntPtr.Zero))
+                    int error = Marshal.GetLastWin32Error();
+                    if (error != ERROR_INSUFFICIENT_BUFFER || required <= capacity)
+                    {
+                        onFailure?.Invoke("读取路径", error);
                         continue;
-                    string path = Marshal.PtrToStringUni(IntPtr.Add(detail, 4)) ?? "";
-                    if (path.Length == 0) continue;
-
-                    var info = OpenAndQuery(path, isTarget, includeStrings);
-                    if (info != null) { result.Add(info); openedCount++; }
+                    }
+                    detail = Marshal.ReAllocHGlobal(detail, checked((int)required));
+                    capacity = required;
+                    Marshal.WriteInt32(detail, IntPtr.Size == 8 ? 8 : 6);
+                    if (!SetupApiNative.SetupDiGetDeviceInterfaceDetailW(devInfo, ref ifData, detail, capacity, out _, IntPtr.Zero))
+                    {
+                        onFailure?.Invoke("重读路径", Marshal.GetLastWin32Error());
+                        continue;
+                    }
                 }
-                finally
-                {
-                    Marshal.FreeHGlobal(detail);
-                }
+                string path = Marshal.PtrToStringUni(IntPtr.Add(detail, 4)) ?? "";
+                if (path.Length == 0) continue;
+                var info = OpenAndQuery(path, isTarget, includeStrings, onFailure);
+                if (info != null) { result.Add(info); openedCount++; }
             }
         }
         finally
         {
+            Marshal.FreeHGlobal(detail);
             SetupApiNative.SetupDiDestroyDeviceInfoList(devInfo);
         }
 
@@ -92,15 +107,23 @@ public static class HidEnumerator
     }
 
     private static HidInterfaceInfo? OpenAndQuery(
-        string path, Func<ushort, ushort, bool>? isTarget, bool includeStrings)
+        string path, Func<ushort, ushort, bool>? isTarget, bool includeStrings, Action<string, int>? onFailure)
     {
         // 属性读取一律 access=0 打开（系统独占的键盘/鼠标顶层集合也允许）
         using var h = KernelNative.CreateFileW(path, 0, KernelNative.FILE_SHARE_READ | KernelNative.FILE_SHARE_WRITE,
             IntPtr.Zero, KernelNative.OPEN_EXISTING, 0, IntPtr.Zero);
-        if (h.IsInvalid) return null;
+        if (h.IsInvalid)
+        {
+            onFailure?.Invoke("打开设备", Marshal.GetLastWin32Error());
+            return null;
+        }
 
         var attrs = new HidNative.HIDD_ATTRIBUTES { Size = (uint)Marshal.SizeOf<HidNative.HIDD_ATTRIBUTES>() };
-        if (!HidNative.HidD_GetAttributes(h, ref attrs)) return null;
+        if (!HidNative.HidD_GetAttributes(h, ref attrs))
+        {
+            onFailure?.Invoke("读取属性", Marshal.GetLastWin32Error());
+            return null;
+        }
         // 非目标设备：跳过 caps 与字符串读取，也不纳入结果
         if (isTarget != null && !isTarget(attrs.VendorId, attrs.ProductId)) return null;
 

@@ -217,7 +217,8 @@ public sealed partial class PopupWindow : Window
         {
             desired = FallbackHeight(deviceCount);
         }
-        Native.ConsoleHelper.WriteDebug($"[popup] measure header={headerH} list={listH} desired={desired} cap={capDip} scroll={desired > capDip}");
+        if (Native.ConsoleHelper.DebugEnabled)
+            Native.ConsoleHelper.WriteDebug($"[popup] measure header={headerH} list={listH} desired={desired} cap={capDip} scroll={desired > capDip}");
 
         if (desired <= capDip) return (desired, false);
         return (capDip, true);

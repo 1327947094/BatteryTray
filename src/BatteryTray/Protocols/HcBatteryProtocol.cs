@@ -58,7 +58,7 @@ public sealed class HcBatteryProtocol : IProtocol
                 return null;
             }
             var resp = ch.ReadTimeout(attempt == 0 ? 900 : 800);
-            if (resp != null)
+            if (resp != null && Native.ConsoleHelper.DebugEnabled)
                 Native.ConsoleHelper.WriteDebug($"[hc] 原始帧 {Convert.ToHexString(resp.AsSpan(0, Math.Min(12, resp.Length)))}");
             if (TryParseBattery(spec, resp)) return BatteryOf(spec, resp!, fromLinkWait: false);
         }
@@ -76,7 +76,8 @@ public sealed class HcBatteryProtocol : IProtocol
             var resp = ch.ReadTimeout(800);
             if (resp != null && TryParseBattery(spec, resp))
             {
-                Native.ConsoleHelper.WriteDebug($"[hc] 链路就绪后读到 level={resp[5]}（等链第{w + 1}轮）");
+                if (Native.ConsoleHelper.DebugEnabled)
+                    Native.ConsoleHelper.WriteDebug($"[hc] 链路就绪后读到 level={resp[5]}（等链第{w + 1}轮）");
                 return BatteryOf(spec, resp, fromLinkWait: true);
             }
         }

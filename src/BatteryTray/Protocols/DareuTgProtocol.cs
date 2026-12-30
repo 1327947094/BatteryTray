@@ -27,6 +27,13 @@ public sealed class DareuTgProtocol : IProtocol
            && iface.FeatureReportByteLength == 65;
 
     public BatteryReading? TryRead(DeviceSpec spec, HidInterfaceInfo iface)
+        => TryReadCore(spec, iface, quickProbe: false);
+
+    public BatteryReading? TryRead(DeviceSpec spec, HidInterfaceInfo iface,
+        IReadOnlyList<HidInterfaceInfo> allInterfaces, bool quickProbe)
+        => TryReadCore(spec, iface, quickProbe);
+
+    private BatteryReading? TryReadCore(DeviceSpec spec, HidInterfaceInfo iface, bool quickProbe)
     {
         using var h = Open(iface, write: true) ?? Open(iface, write: false);
         if (h == null)
@@ -35,28 +42,43 @@ public sealed class DareuTgProtocol : IProtocol
             return null;
         }
 
-        // 通道预检：dongle 连接状态（CLASS_DEVICE + 0xA0）——只用于日志，验证 feature 通道活性
-        var st = Send(h, 0x00, 0x07, 0x00, 0xA0) ? PollOnce(h, 0x00, 0x00, 0xA0, 300) : null;
-        if (st != null)
-            Native.ConsoleHelper.WriteDebug($"[tg-kbd] dongle状态 {Convert.ToHexString(st.AsSpan(0, 16))} connectCount={st[7]}");
-        else
-            Native.ConsoleHelper.WriteLine("[tg-kbd] dongle状态查询无回（feature 通道疑不响应）");
+        if (!quickProbe)
+        {
+            // 通道预检：dongle 连接状态（CLASS_DEVICE + 0xA0）——只用于日志，验证 feature 通道活性
+            var st = Send(h, 0x00, 0x07, 0x00, 0xA0) ? PollOnce(h, 0x00, 0x00, 0xA0, 300) : null;
+            if (st != null)
+            {
+                if (Native.ConsoleHelper.DebugEnabled)
+                    Native.ConsoleHelper.WriteDebug($"[tg-kbd] dongle状态 {Convert.ToHexString(st.AsSpan(0, 16))} connectCount={st[7]}");
+            }
+            else
+                Native.ConsoleHelper.WriteLine("[tg-kbd] dongle状态查询无回（feature 通道疑不响应）");
+        }
 
-        // 电池查询：无线槽位 TargetId=(i+1)<<4，另兑底有线 0。
+        return QueryBattery(spec, quickProbe, targetId =>
+            Send(h, targetId, 0x03, ClassPower, GetCmd)
+                ? PollOnce(h, targetId, ClassPower, GetCmd, 350)
+                : null);
+    }
+
+    internal BatteryReading? QueryBattery(DeviceSpec spec, bool quickProbe, Func<byte, byte[]?> query)
+    {
+        // 电池查询：无线槽位 TargetId=(i+1)<<4，另兜底有线 0。
         // 轮转扫描（每轮每槽各试一次），避免在错槽位连续耗两轮超时。
-        var targetIds = new byte[] { 0x10, 0x20, 0x30, 0x00 };
-        for (int attempt = 0; attempt < 2; attempt++)
+        ReadOnlySpan<byte> targetIds = [0x10, 0x20, 0x30, 0x00];
+        for (int attempt = 0; attempt < (quickProbe ? 1 : 2); attempt++)
         {
             foreach (byte targetId in targetIds)
             {
-                if (!Send(h, targetId, 0x03, ClassPower, GetCmd)) continue; // Send 失败跳过本槽
-                var resp = PollOnce(h, targetId, ClassPower, GetCmd, 350);
-                if (resp == null) continue;
+                if (KeyboardPushMonitor.TryGet(spec, 45) is { } push) return push;
+                var resp = query(targetId);
+                if (resp is not { Length: >= 10 }) continue;
 
                 int status = resp[1 + 6 + 0];
                 int level = resp[1 + 6 + 1];
                 int maxLevel = resp[1 + 6 + 2];
-                Native.ConsoleHelper.WriteDebug($"[tg-kbd] ready tid={targetId:X2} status={status} level={level} max={maxLevel}");
+                if (Native.ConsoleHelper.DebugEnabled)
+                    Native.ConsoleHelper.WriteDebug($"[tg-kbd] ready tid={targetId:X2} status={status} level={level} max={maxLevel}");
                 // MaxLevel 异常（0 或 level 超过 max）拒绝该帧；否则按 MaxLevel 缩放到百分比
                 if (maxLevel > 0 && level <= maxLevel)
                 {
@@ -97,7 +119,7 @@ public sealed class DareuTgProtocol : IProtocol
     /// 且 HDR_STATUS 高半字节回显 TargetId（低半字节为状态）才算就绪。</summary>
     private static byte[]? PollOnce(Microsoft.Win32.SafeHandles.SafeFileHandle h, byte wantTargetId, byte wantClass, byte wantCmd, int timeoutMs)
     {
-        var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+        long deadline = Environment.TickCount64 + timeoutMs;
         do
         {
             var resp = new byte[65];
@@ -110,7 +132,7 @@ public sealed class DareuTgProtocol : IProtocol
                     return resp;
             }
             Thread.Sleep(10);
-        } while (DateTime.UtcNow < deadline);
+        } while (Environment.TickCount64 < deadline);
         return null;
     }
 

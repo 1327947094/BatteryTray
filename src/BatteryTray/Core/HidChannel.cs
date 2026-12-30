@@ -55,35 +55,7 @@ public sealed class HidChannel : IDisposable
         var buf = new byte[OutputLength > 0 ? OutputLength : frame.Length];
         Array.Copy(frame, buf, Math.Min(frame.Length, buf.Length));
 
-        using var evt = new ManualResetEvent(false);
-        var no = new System.Threading.NativeOverlapped { EventHandle = evt.SafeWaitHandle.DangerousGetHandle() };
-
-        bool ok = KernelNative.WriteFile(_write!, buf, (uint)buf.Length, out _, ref no);
-        if (!ok)
-        {
-            int err = Marshal.GetLastWin32Error();
-            if (err != 997 /* ERROR_IO_PENDING */) { LastError = err; return false; }
-        }
-
-        uint wait = KernelNative.WaitForSingleObject(evt.SafeWaitHandle, (uint)Math.Max(1, timeoutMs));
-        if (wait == KernelNative.WAIT_TIMEOUT)
-        {
-            KernelNative.CancelIoEx(_write!, IntPtr.Zero);
-            // 关键收尾：等被取消的 IRP 真正完成后再释放事件句柄。
-            // 否则迟到的完成包会写入已回收复用的 HANDLE 值 → 句柄污染，运行几分钟后进程随机崩溃。
-            try { KernelNative.WaitForSingleObject(evt.SafeWaitHandle, 1000); } catch { }
-            try { KernelNative.GetOverlappedResult(_write!, ref no, out _, false); } catch { }
-            LastError = 1460; // ERROR_TIMEOUT
-            return false;
-        }
-        if (wait != KernelNative.WAIT_OBJECT_0) { LastError = Marshal.GetLastWin32Error(); return false; }
-        if (!KernelNative.GetOverlappedResult(_write!, ref no, out _, false))
-        {
-            LastError = Marshal.GetLastWin32Error();
-            return false;
-        }
-        LastError = 0;
-        return true;
+        return Transfer(_write!, buf, timeoutMs, write: true, out int count) && count == buf.Length;
     }
 
     /// <summary>最近一次 ReadTimeout 返回 null 的原因（诊断）：1=真超时 2=等待失败 3=GetOverlapped失败 4=零字节 5=句柄不可读 -1=未发生</summary>
@@ -97,41 +69,60 @@ public sealed class HidChannel : IDisposable
         int len = InputLength > 0 ? InputLength : 64;
         var buf = new byte[len];
 
-        using var evt = new ManualResetEvent(false);
-        var no = new System.Threading.NativeOverlapped { EventHandle = evt.SafeWaitHandle.DangerousGetHandle() };
-
-        bool ok = KernelNative.ReadFile(_read!, buf, (uint)len, out _, ref no);
-        if (!ok)
-        {
-            int err = Marshal.GetLastWin32Error();
-            if (err != 997) { LastReadNullKind = 2; return null; }
-        }
-
-        uint wait = KernelNative.WaitForSingleObject(evt.SafeWaitHandle, (uint)Math.Max(1, timeoutMs));
-        if (wait == KernelNative.WAIT_TIMEOUT)
-        {
-            KernelNative.CancelIoEx(_read!, IntPtr.Zero);
-            // 关键收尾：等被取消的 IRP 真正完成后再释放事件句柄（防句柄回收竞态 → 进程随机崩溃）
-            try { KernelNative.WaitForSingleObject(evt.SafeWaitHandle, 1000); } catch { }
-            try { KernelNative.GetOverlappedResult(_read!, ref no, out _, false); } catch { }
-            LastError = 1460; // ERROR_TIMEOUT
-            LastReadNullKind = 1;
-            return null;
-        }
-        if (wait != KernelNative.WAIT_OBJECT_0) { LastReadNullKind = 2; return null; }
-        if (!KernelNative.GetOverlappedResult(_read!, ref no, out uint transferred, false))
-        {
-            LastReadNullKind = 3;
-            return null;
-        }
+        if (!Transfer(_read!, buf, timeoutMs, write: false, out int transferred)) return null;
         if (transferred == 0) { LastReadNullKind = 4; return null; }
-        if (transferred < buf.Length) Array.Resize(ref buf, (int)transferred);
+        if (transferred < buf.Length) Array.Resize(ref buf, transferred);
         return buf;
+    }
+
+    private unsafe bool Transfer(SafeFileHandle handle, byte[] buffer, int timeoutMs, bool write, out int count)
+    {
+        count = 0;
+        LastError = 0;
+        using var evt = new ManualResetEvent(false);
+        var operation = new NativeOverlapped { EventHandle = evt.SafeWaitHandle.DangerousGetHandle() };
+        // 分别锁定读写句柄，避免 Dispose 在 I/O 完成前关闭句柄。
+        lock (handle)
+        fixed (byte* data = buffer)
+        {
+            bool done = write
+                ? KernelNative.WriteFile(handle, data, (uint)buffer.Length, out _, &operation)
+                : KernelNative.ReadFile(handle, data, (uint)buffer.Length, out _, &operation);
+            if (!done)
+            {
+                int error = Marshal.GetLastWin32Error();
+                if (error != 997) // ERROR_IO_PENDING
+                {
+                    LastError = error;
+                    if (!write) LastReadNullKind = 2;
+                    return false;
+                }
+                uint wait = KernelNative.WaitForSingleObject(evt.SafeWaitHandle, (uint)Math.Max(1, timeoutMs));
+                if (wait != KernelNative.WAIT_OBJECT_0)
+                {
+                    bool timeout = wait == KernelNative.WAIT_TIMEOUT;
+                    LastError = timeout ? 1460 : Marshal.GetLastWin32Error();
+                    if (!write) LastReadNullKind = timeout ? 1 : 2;
+                    // 取消仅发出请求。等待最终完成后才允许释放栈上的 OVERLAPPED、事件和固定缓冲区。
+                    KernelNative.CancelIoEx(handle, (IntPtr)(&operation));
+                    KernelNative.GetOverlappedResult(handle, &operation, out _, true);
+                    return false;
+                }
+            }
+            if (!KernelNative.GetOverlappedResult(handle, &operation, out uint transferred, true))
+            {
+                LastError = Marshal.GetLastWin32Error();
+                if (!write) LastReadNullKind = 3;
+                return false;
+            }
+            count = (int)transferred;
+            return true;
+        }
     }
 
     public void Dispose()
     {
-        try { _read?.Dispose(); } catch { }
-        try { _write?.Dispose(); } catch { }
+        if (_read != null) lock (_read) _read.Dispose();
+        if (_write != null) lock (_write) _write.Dispose();
     }
 }

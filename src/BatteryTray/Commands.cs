@@ -373,7 +373,7 @@ public static class Commands
         dw.WriteBytes(bgra);
         var buf = dw.DetachBuffer();
 
-        var sb = new Windows.Graphics.Imaging.SoftwareBitmap(
+        using var sb = new Windows.Graphics.Imaging.SoftwareBitmap(
             Windows.Graphics.Imaging.BitmapPixelFormat.Bgra8, w, h,
             Windows.Graphics.Imaging.BitmapAlphaMode.Straight);
         sb.CopyFromBuffer(buf);
@@ -384,13 +384,14 @@ public static class Commands
         enc.SetSoftwareBitmap(sb);
         await enc.FlushAsync();
 
-        string dir = Path.GetDirectoryName(Path.GetFullPath(outPath))!;
-        var folder = await Windows.Storage.StorageFolder.GetFolderFromPathAsync(dir);
-        var file = await folder.CreateFileAsync(Path.GetFileName(outPath),
-            Windows.Storage.CreationCollisionOption.ReplaceExisting);
-        using var outStream = await file.OpenAsync(Windows.Storage.FileAccessMode.ReadWrite);
+        // 桌面应用直接写入调用方指定的路径，避免 StorageFolder 对普通工作目录的访问限制。
         ras.Seek(0);
-        await Windows.Storage.Streams.RandomAccessStream.CopyAsync(ras, outStream);
+        using var reader = new Windows.Storage.Streams.DataReader(ras);
+        uint size = checked((uint)ras.Size);
+        if (await reader.LoadAsync(size) != size) throw new EndOfStreamException();
+        var png = new byte[size];
+        reader.ReadBytes(png);
+        await File.WriteAllBytesAsync(outPath, png);
     }
 
     /// <summary>--list-hid：打印全部 HID 接口（诊断用，随 --debug 语义走控制台）。</summary>
@@ -407,7 +408,11 @@ public static class Commands
             Native.ConsoleHelper.WriteLine($"SP_DEVICE_INTERFACE_DATA.SizeOf = {sz}");
 
             // —— 诊断 2：用取到的 GUID 枚举 ——
-            var list = Core.HidEnumerator.EnumerateAll(out int total, out int opened, out int lastErr);
+            var failures = new Dictionary<(string Stage, int Error), int>();
+            var list = Core.HidEnumerator.EnumerateAll(out int total, out int opened, out int lastErr,
+                (stage, error) => failures[(stage, error)] = failures.GetValueOrDefault((stage, error)) + 1);
+            foreach (var (cause, count) in failures)
+                Native.ConsoleHelper.WriteLine($"[HID] {cause.Stage}失败 {count} 次，Win32={cause.Error}");
             Native.ConsoleHelper.WriteLine($"接口枚举={total} 属性读取成功={opened} lastError={lastErr}");
 
             // —— 诊断 3：硬编码 HID 类 GUID 再试 ——

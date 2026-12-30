@@ -41,6 +41,7 @@ public static class BatteryService
     private static RefreshReason _rerunReason = RefreshReason.Timed;
 
     private static readonly object SyncRoot = new();
+    private static int _generation;
 
     // 耳机防电音退避：连续探测失败后，定时刷新在 _headsetNextProbeAt 前不再打扰 dongle
     // （退避 1→2→4→5 分钟封顶）；手动刷新/启动/重扫不受退避限制，成功即清零。
@@ -101,8 +102,9 @@ public static class BatteryService
                     // 单飞 + 最多连环补刷 3 次（防按键风暴）；检查与清标记同锁，无丢失唤醒
                     again = _rerunRequested && reruns < 3;
                     _rerunRequested = false;
-                    if (again) { reruns++; currentReason = _rerunReason; _rerunReason = RefreshReason.Timed; }
+                    if (again) { reruns++; currentReason = _rerunReason; }
                     else _refreshing = false;
+                    _rerunReason = RefreshReason.Timed;
                 }
                 if (!again) return result;
             }
@@ -116,6 +118,7 @@ public static class BatteryService
 
     private static IReadOnlyList<BatteryReading> DoRefresh(RefreshReason reason)
     {
+        int generation = Volatile.Read(ref _generation);
         var swStart = DateTime.Now;
         RuntimeLog.Write($"[刷新] 开始 reason={reason}");
         var specs = MonitoredSpecs();
@@ -127,13 +130,23 @@ public static class BatteryService
             interfaces = new List<HidInterfaceInfo>();
         }
 
-        var readings = new List<BatteryReading>(specs.Count);
-        foreach (var spec in specs)
-            readings.Add(ReadDevice(spec, interfaces, reason));
+        if (specs.Contains(DeviceSpec.Keyboard))
+        {
+            lock (SyncRoot)
+            {
+                if (generation != _generation) return Last;
+                KeyboardPushMonitor.EnsureStarted(interfaces);
+            }
+        }
 
-        var arr = readings.ToArray();
+        // 三种设备使用互不重叠的 VID/PID。按设备并行，同一设备的协议链保持串行。
+        var arr = new BatteryReading[specs.Count];
+        Parallel.For(0, specs.Count, new ParallelOptions { MaxDegreeOfParallelism = 3 },
+            i => arr[i] = ReadDevice(specs[i], interfaces, reason, generation));
+
         lock (SyncRoot)
         {
+            if (generation != _generation) return Last; // 重扫前的在途读数不得回填缓存
             foreach (var r in arr)
             {
                 Previous[r.Key] = r;
@@ -157,10 +170,11 @@ public static class BatteryService
     {
         lock (SyncRoot)
         {
+            _generation++;
             Previous.Clear(); LastSuccess.Clear();
             _headsetFailStreak = 0; _headsetNextProbeAt = DateTimeOffset.MinValue;
+            KeyboardPushMonitor.ResetChannels();
         }
-        KeyboardPushMonitor.ResetChannels();
         RuntimeLog.Write("[重扫] 已清 Previous + 推送通道重建标记（下一轮全量重枚举）");
     }
 
@@ -169,7 +183,7 @@ public static class BatteryService
     /// 实际探测失败则退避 1→2→4→5 分钟封顶，新鲜成功清零。手动/启动不被退避挡，
     /// 但失败同样计入退避，避免手动失败后定时刷新紧接着再打一轮。
     /// </summary>
-    private static BatteryReading ReadDevice(DeviceSpec spec, List<HidInterfaceInfo> interfaces, RefreshReason reason)
+    private static BatteryReading ReadDevice(DeviceSpec spec, List<HidInterfaceInfo> interfaces, RefreshReason reason, int generation)
     {
         if (spec.Key != "headset")
             return ReadDeviceCore(spec, interfaces, reason, skipProbe: false, out _);
@@ -185,6 +199,7 @@ public static class BatteryService
             && !reading.Source.EndsWith("（缓存）", StringComparison.Ordinal);
         lock (SyncRoot)
         {
+            if (generation != _generation) return reading;
             if (freshSuccess)
             {
                 _headsetFailStreak = 0;
@@ -209,7 +224,6 @@ public static class BatteryService
         // 键盘：先看推送监听缓存（dongle 每~12s 推一帧，休眠也有），45s 内算新鲜
         if (spec.Key == "keyboard")
         {
-            KeyboardPushMonitor.EnsureStarted();
             var fresh = KeyboardPushMonitor.TryGet(spec, 45);
             if (fresh != null) return fresh;
         }
@@ -221,7 +235,7 @@ public static class BatteryService
         // 例外：耳机定时短探测时 HC 单次失败即停链，不再叠加 JL/标准 HID 等往返打扰音频，
         // 失败交给退避；手动/启动仍走完整链。
         BatteryReading? bestHint = null;
-        bool quickProbe = spec.Key == "headset" && reason == RefreshReason.Timed;
+        bool quickProbe = reason == RefreshReason.Timed && spec.Key is "headset" or "keyboard";
         foreach (string key in spec.ProtocolChain)
         {
             if (skipProbe || candidates.Count == 0) break;
@@ -246,6 +260,8 @@ public static class BatteryService
                     RuntimeLog.WriteException($"协议{key}({iface.VidPid})", ex);
                 }
                 if (reading?.Success == true) return reading;
+                if (attempted && spec.Key == "keyboard" && KeyboardPushMonitor.TryGet(spec, 45) is { } pushFrame)
+                    return pushFrame;
                 if (reading?.Hint != null) bestHint ??= reading;
                 if (quickProbe && attempted && key == "hc-battery") { stopChain = true; break; }
             }
@@ -278,19 +294,15 @@ public static class BatteryService
         // 键盘冷启动窗口：首帧推送要 ~12s 才到；Tg 失败后再等推送补一帧（≤8s）
         if (spec.Key == "keyboard" && candidates.Count > 0)
         {
-            for (int i = 0; i < 16; i++)
-            {
-                Thread.Sleep(500);
-                var push = KeyboardPushMonitor.TryGet(spec, 45);
-                if (push != null) return push;
-            }
+            var push = KeyboardPushMonitor.WaitForFresh(spec, 8000);
+            if (push != null) return push;
         }
 
         if (spec.Key == "keyboard")
         {
             // 最后兜底：监听里的旧值（带原更新时间），上限与 8 小时缓存一致，
             // 避免把几天前的电量当当前值展示（低电量提醒另有新鲜度门槛，不会误报）。
-            var stale = KeyboardPushMonitor.TryGet(spec, 8 * 3600);
+            var stale = KeyboardPushMonitor.TryGet(spec, 8 * 3600, cached: true);
             if (stale != null) return stale;
         }
 

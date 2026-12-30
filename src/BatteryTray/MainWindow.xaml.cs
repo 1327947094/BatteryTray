@@ -379,10 +379,12 @@ public sealed partial class MainWindow : Window
     {
         if (_suppressEvents) return;
         if (IntervalCombo.SelectedItem is not ComboBoxItem { Tag: int sec }) return;
-        var s = SettingsStore.Load();
-        if (s.IntervalSeconds == sec) return;
-        s.IntervalSeconds = sec;
-        SettingsStore.Save(s);
+        SettingsStore.Update(s =>
+        {
+            if (s.IntervalSeconds == sec) return false;
+            s.IntervalSeconds = sec;
+            return true;
+        });
         TrayThread.Instance?.SetInterval(sec * 1000);
     }
 
@@ -433,21 +435,23 @@ public sealed partial class MainWindow : Window
     private void LowBatterySettings_Changed(object sender, TextChangedEventArgs e)
     {
         if (_suppressEvents) return;
-        var s = SettingsStore.Load();
-        bool dirty = false;
-        if (int.TryParse(LowPctBox.Text?.Trim(), out int pct) && pct >= 1 && pct <= 100 && s.LowBatteryPercent != pct)
+        SettingsStore.Update(s =>
         {
-            s.LowBatteryPercent = pct;
-            dirty = true;
-        }
-        if (double.TryParse(LowHoursBox.Text?.Trim(), System.Globalization.NumberStyles.Float,
-                System.Globalization.CultureInfo.InvariantCulture, out double hrs) && hrs >= 0 && hrs <= 24 * 30
-                && Math.Abs(s.LowBatteryIntervalHours - hrs) > 0.001)
-        {
-            s.LowBatteryIntervalHours = hrs;
-            dirty = true;
-        }
-        if (dirty) SettingsStore.Save(s);
+            bool dirty = false;
+            if (int.TryParse(LowPctBox.Text?.Trim(), out int pct) && pct >= 1 && pct <= 100 && s.LowBatteryPercent != pct)
+            {
+                s.LowBatteryPercent = pct;
+                dirty = true;
+            }
+            if (double.TryParse(LowHoursBox.Text?.Trim(), System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out double hrs) && hrs >= 0 && hrs <= 24 * 30
+                    && Math.Abs(s.LowBatteryIntervalHours - hrs) > 0.001)
+            {
+                s.LowBatteryIntervalHours = hrs;
+                dirty = true;
+            }
+            return dirty;
+        });
     }
 
     /// <summary>低电量通知测试：立即发一条系统通知（演示文案，不写提醒时间戳、不受阈值限制）。</summary>

@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <SourceDir>../../src/BatteryTray</SourceDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(SourceDir)/Core/*.cs" Exclude="$(SourceDir)/Core/AppPaths.cs;$(SourceDir)/Core/HidEnumerator.cs" />
+    <Compile Include="$(SourceDir)/Protocols/*.cs" />
+    <Compile Include="$(SourceDir)/Native/ConsoleHelper.cs;$(SourceDir)/Native/KernelNative.cs;$(SourceDir)/Native/HidNative.cs" />
+  </ItemGroup>
+</Project>

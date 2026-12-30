@@ -79,7 +79,8 @@ public sealed class JmBatteryProtocol : IProtocol
 
             int level = resp[6];
             int status = resp[7];
-            Native.ConsoleHelper.WriteDebug($"[jm] battery resp={Convert.ToHexString(resp)} level={level} status={status}");
+            if (Native.ConsoleHelper.DebugEnabled)
+                Native.ConsoleHelper.WriteDebug($"[jm] battery resp={Convert.ToHexString(resp)} level={level} status={status}");
             if (level <= 100)
             {
                 return new BatteryReading

@@ -6,23 +6,28 @@ namespace BatteryTray.Core;
 /// 键盘电量推送监听：A98 dongle（260D:0037）在 FF00/0001 vendor 输入通道周期推送状态帧，
 /// 电池帧形如 `04 07 01 01 00 &lt;Level&gt; …`（电量=字节[5]，实测 0x51=81% 与 Tg feature 查询一致），
 /// 约每 12 秒一帧，**键盘无线休眠时依然推送**（dongle 侧缓存）——比 feature 轮询可靠。
-/// 常驻一个线程池循环：overlapped 长超时读各 FF00 集合（单通道 6s），空闲近零 CPU；
+/// 常驻一个后台线程：overlapped 长超时读各 FF00 集合（单通道 6s），空闲近零 CPU；
 /// 通道集合未变化时复用现有句柄，不周期性销毁重建。
 /// </summary>
 public static class KeyboardPushMonitor
 {
     private static int _started;
-    private static int _forceReenum;
+    private static IReadOnlyList<HidInterfaceInfo>? _pendingInterfaces;
+    private static bool _disconnected;
+    private static readonly AutoResetEvent Rescan = new(false);
+    private static int _generation;
     private static int _percent = -1;
     private static DateTimeOffset _at;
     private static int _charge = (int)ChargeState.Unknown;
     private static readonly object Gate = new();
 
-    /// <summary>幂等启动后台监听。</summary>
-    public static void EnsureStarted()
+    /// <summary>复用刷新线程已枚举的接口，唤醒正在退避的监听线程。</summary>
+    public static void EnsureStarted(IReadOnlyList<HidInterfaceInfo> interfaces)
     {
+        Interlocked.Exchange(ref _pendingInterfaces, interfaces);
+        Rescan.Set();
         if (Interlocked.Exchange(ref _started, 1) != 0) return;
-        Task.Run(Loop);
+        new Thread(Loop) { IsBackground = true, Name = "BatteryTray.Keyboard" }.Start();
     }
 
     /// <summary>“重新读取设备”：清缓存 + 强制下一轮重建通道。</summary>
@@ -30,29 +35,53 @@ public static class KeyboardPushMonitor
     {
         lock (Gate)
         {
+            _generation++;
+            Interlocked.Exchange(ref _pendingInterfaces, null);
+            Monitor.PulseAll(Gate);
             _percent = -1;
             _at = default;
             _charge = (int)ChargeState.Unknown;
         }
-        Interlocked.Exchange(ref _forceReenum, 1);
+        Rescan.Set();
     }
 
     /// <summary>取缓存电量；maxAge 秒内算新鲜。无数据返回 null。</summary>
-    public static BatteryReading? TryGet(DeviceSpec spec, int maxAgeSeconds)
+    public static BatteryReading? TryGet(DeviceSpec spec, int maxAgeSeconds, bool cached = false)
     {
         lock (Gate)
         {
-            if (_percent < 0) return null;
+            if (_percent < 0 || (_disconnected && !cached)) return null;
             if ((DateTimeOffset.Now - _at).TotalSeconds > maxAgeSeconds) return null;
             return new BatteryReading
             {
                 Key = spec.Key,
                 DisplayName = spec.DisplayName,
                 Percent = _percent,
-                Source = "无线推送监听（FF00）",
+                Source = cached ? "无线推送监听（FF00）（缓存）" : "无线推送监听（FF00）",
                 Charge = (ChargeState)_charge,
                 UpdatedAt = _at,
             };
+        }
+    }
+
+    public static BatteryReading? WaitForFresh(DeviceSpec spec, int timeoutMs)
+    {
+        lock (Gate)
+        {
+            var current = TryGet(spec, 45);
+            if (current != null) return current;
+            // 检查缓存与进入等待共用同一把锁，避免错过首帧。重扫也会唤醒等待者。
+            Monitor.Wait(Gate, timeoutMs);
+            return TryGet(spec, 45);
+        }
+    }
+
+    private static void MarkDisconnected()
+    {
+        lock (Gate)
+        {
+            _disconnected = true;
+            Monitor.PulseAll(Gate);
         }
     }
 
@@ -64,16 +93,23 @@ public static class KeyboardPushMonitor
         int lastChannelCount = -1;        // 日志只在状态变化时写
         int lastIfaceCount = -1;
 
+        int generation = -1;
         while (true)
         {
             try
             {
-                bool forced = Interlocked.Exchange(ref _forceReenum, 0) == 1;
+                int requested = Volatile.Read(ref _generation);
+                bool forced = generation != requested;
+                generation = requested;
                 if (forced) backoffSeconds = 30;
                 // 无通道时也遵守重枚举间隔（退避），不再每 2s 全量枚举
-                if (forced || DateTime.UtcNow >= reenumAt)
+                var snapshot = Interlocked.Exchange(ref _pendingInterfaces, null);
+                if (snapshot != null || forced || DateTime.UtcNow >= reenumAt)
                 {
-                    var ifaces = HidEnumerator.EnumerateForDevice(0x260D, 0x0037).Where(i =>
+                    var keyboard = DeviceSpec.Keyboard;
+                    var interfaces = snapshot ?? HidEnumerator.EnumerateForDevice(keyboard.VendorId, keyboard.ProductId);
+                    var ifaces = interfaces.Where(i =>
+                        keyboard.Matches(i.VendorId, i.ProductId) &&
                         i.UsagePage == 0xFF00 && i.InputReportByteLength >= 6 &&
                         !i.IsSystemExclusiveTopLevel).ToList();
 
@@ -84,6 +120,7 @@ public static class KeyboardPushMonitor
                             string.Equals(i.DevicePath, c.info.DevicePath, StringComparison.OrdinalIgnoreCase)));
                     if (!samePaths)
                     {
+                        if (channels.Count > 0) MarkDisconnected();
                         foreach (var (_, old) in channels) old.Dispose();
                         channels.Clear();
                         foreach (var i in ifaces)
@@ -114,43 +151,63 @@ public static class KeyboardPushMonitor
 
                 if (channels.Count == 0)
                 {
-                    Thread.Sleep(2000);
+                    Rescan.WaitOne((int)Math.Clamp((reenumAt - DateTime.UtcNow).TotalMilliseconds, 1, 120000));
                     continue;
                 }
 
                 // 长读超时：推送约 12s 一帧，单通道挂 6s 等待（唤醒从约 1Hz 降到约 0.17Hz）；
                 // 多通道时串行轮询仍用 800ms，避免后面的通道被饿死。
                 int readTimeoutMs = channels.Count == 1 ? 6000 : 800;
+                bool disconnected = false;
                 bool gotAny = false;
                 bool gotBattery = false;
                 foreach (var (_, ch) in channels)
                 {
                     var resp = ch.ReadTimeout(readTimeoutMs);
-                    if (resp == null) continue;
+                    if (generation != Volatile.Read(ref _generation)) break;
+                    if (resp == null)
+                    {
+                        if (ch.LastReadNullKind == 1) continue; // 正常静默
+                        disconnected = true;
+                        break;
+                    }
                     gotAny = true;
-                    Native.ConsoleHelper.WriteDebug($"[kbd-push] 帧 {Convert.ToHexString(resp.AsSpan(0, Math.Min(12, resp.Length)))}");
+                    if (Native.ConsoleHelper.DebugEnabled)
+                        Native.ConsoleHelper.WriteDebug($"[kbd-push] 帧 {Convert.ToHexString(resp.AsSpan(0, Math.Min(12, resp.Length)))}");
                     if (resp.Length >= 6 && resp[0] == 0x04 && resp[1] == 0x07 && resp[5] <= 100)
                     {
                         gotBattery = true;
                         lock (Gate)
                         {
+                            if (generation != _generation) break;
                             bool changed = _percent != resp[5];
+                            _disconnected = false;
                             _percent = resp[5];
                             _at = DateTimeOffset.Now;
                             // 推送帧 [4] 作为充电标志（0=未充/1=充电中，待插电实测确认；[3] 恒01视为已连接）
                             _charge = resp.Length >= 5
                                 ? (int)(resp[4] == 1 ? ChargeState.Charging : resp[4] == 0 ? ChargeState.Normal : ChargeState.Unknown)
                                 : (int)ChargeState.Unknown;
+                            Monitor.PulseAll(Gate);
                             if (changed)
                                 Native.ConsoleHelper.WriteLine($"[kbd-push] 捕获电量帧 level={resp[5]} chargeByte={resp[4]}");
                         }
                     }
+                }
+                if (disconnected)
+                {
+                    MarkDisconnected();
+                    foreach (var (_, old) in channels) old.Dispose();
+                    channels.Clear();
+                    reenumAt = DateTime.UtcNow.AddSeconds(2);
+                    continue;
                 }
                 // 读本身已长阻塞；只有非电量帧连发时小歇，防忙循环刷帧
                 if (gotAny && !gotBattery) Thread.Sleep(50);
             }
             catch
             {
+                MarkDisconnected();
                 // 句柄失效等：清空后按退避间隔重枚举（避免异常时高频枚举）
                 foreach (var (_, old) in channels) { try { old.Dispose(); } catch { } }
                 channels.Clear();
@@ -158,7 +215,7 @@ public static class KeyboardPushMonitor
                 lastIfaceCount = -1;
                 reenumAt = DateTime.UtcNow.AddSeconds(backoffSeconds);
                 backoffSeconds = Math.Min(120, backoffSeconds * 2);
-                Thread.Sleep(2000);
+                Rescan.WaitOne((int)Math.Clamp((reenumAt - DateTime.UtcNow).TotalMilliseconds, 1, 120000));
             }
         }
     }

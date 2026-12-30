@@ -51,7 +51,7 @@ public static class HidNative
     // 注意：hid.dll 的 HidD_* 全部返回 BOOLEAN（1字节），必须按 U1 封送，
     // 否则失败时会读到残留 EAX 而“假成功”。
 
-    [DllImport("hid.dll")]
+    [DllImport("hid.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.U1)]
     public static extern bool HidD_GetAttributes(SafeFileHandle hidDeviceObject, ref HIDD_ATTRIBUTES attributes);
 

@@ -46,7 +46,8 @@ public static class ConsoleHelper
         protected override bool ReleaseHandle() => true;
     }
 
-    private static bool _attached;
+    private static volatile bool _attached;
+    public static bool DebugEnabled => _attached;
     private static bool _tried;
 
     /// <summary>按参数决定是否附着控制台：--debug 或 --once。</summary>

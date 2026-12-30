@@ -6,6 +6,9 @@ public static class AppPaths
 {
     private static string? _dir;
 
+    public static string LocalDataDir => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BatteryTray");
+
     public static string Dir =>
         _dir ??= Path.GetDirectoryName(Environment.ProcessPath ?? AppContext.BaseDirectory)
                   ?? AppContext.BaseDirectory;

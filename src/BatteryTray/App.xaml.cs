@@ -31,7 +31,7 @@ public sealed partial class App : Application
         UiDispatcher = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
 
         // 配置文件丢失时自愈：用默认值立即落盘（含 MonitorKeyboard=true）
-        try { Core.SettingsStore.Save(Core.SettingsStore.Load()); } catch { }
+        try { Core.SettingsStore.Update(_ => true); } catch { }
 
         // 预解码托盘字形（托盘线程之后同步取用）
         _ = Assets.AssetStore.PreloadGlyphsAsync();

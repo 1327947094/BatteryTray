@@ -7,6 +7,8 @@ namespace BatteryTray.Core;
 /// <summary>标定条目（手动标定协议用）。</summary>
 public sealed class CalibrationEntry
 {
+    internal CalibrationEntry Copy() => (CalibrationEntry)MemberwiseClone();
+
     public ushort Vid { get; set; }
     public ushort Pid { get; set; }
     public int ReportId { get; set; }
@@ -38,6 +40,14 @@ public sealed class CalibrationEntry
 /// <summary>应用设置（存应用目录 settings.json；不可写时回落 %LocalAppData%\BatteryTray\；旧位置自动迁移）。</summary>
 public sealed class AppSettings
 {
+    internal AppSettings Copy()
+    {
+        var copy = (AppSettings)MemberwiseClone();
+        copy.Calibrations = Calibrations.ConvertAll(c => c.Copy());
+        copy.LowBatteryLastAlert = new(LowBatteryLastAlert);
+        return copy;
+    }
+
     public int IntervalSeconds { get; set; } = 60;
     public bool MonitorKeyboard { get; set; } = true;
     public List<CalibrationEntry> Calibrations { get; set; } = new();
@@ -71,37 +81,40 @@ public static class SettingsStore
         _useLegacyFallback ? LegacyFilePath : Path.Combine(AppPaths.Dir, "settings.json");
 
     /// <summary>旧位置（%LOCALAPPDATA%\BatteryTray\），用于一次性迁移与写入回落。</summary>
-    public static string LegacyFilePath =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "BatteryTray", "settings.json");
+    public static string LegacyFilePath => Path.Combine(DirectoryPath, "settings.json");
 
-    /// <summary>LocalAppData 下的兜底目录（应用目录不可写时用）。</summary>
-    public static string DirectoryPath =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BatteryTray");
+    public static string DirectoryPath => AppPaths.LocalDataDir;
 
     public static AppSettings Load()
     {
         lock (Gate)
         {
-            if (_cache != null) return _cache;
+            if (_cache != null) return _cache.Copy();
 
-            // 一次性迁移：应用目录没有配置而旧位置有 → 拷贝过来
-            try
+            // 回退写入后应用目录可能仍保留旧文件。重启时优先使用更新的配置。
+            _useLegacyFallback = false;
+            string primary = FilePath;
+            if (File.Exists(LegacyFilePath))
             {
-                if (!File.Exists(FilePath) && File.Exists(LegacyFilePath))
+                try
                 {
-                    Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
-                    File.Copy(LegacyFilePath, FilePath, overwrite: true);
+                    if (!File.Exists(primary))
+                        File.Copy(LegacyFilePath, primary, overwrite: false);
+                    else if (File.GetLastWriteTimeUtc(LegacyFilePath) > File.GetLastWriteTimeUtc(primary))
+                        _useLegacyFallback = true;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    _useLegacyFallback = true;
                 }
             }
-            catch { /* 迁移失败走默认 */ }
 
             try
             {
                 if (File.Exists(FilePath))
                 {
                     var s = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(FilePath), JsonOpts);
-                    if (s != null) { Normalize(s); _cache = s; return _cache; }
+                    if (s != null) { Normalize(s); _cache = s; return _cache.Copy(); }
                     throw new JsonException("settings.json 内容为空对象");
                 }
             }
@@ -121,32 +134,43 @@ public static class SettingsStore
                 catch { /* 备份失败也要继续用默认值 */ }
             }
             _cache = new AppSettings();
-            return _cache;
+            return _cache.Copy();
         }
     }
 
-    public static void Save(AppSettings settings)
+    // 在同一临界区内基于最新快照修改，避免 UI、提醒和标定相互覆盖。
+    public static void Update(Func<AppSettings, bool> change)
+    {
+        lock (Gate)
+        {
+            var snapshot = Load();
+            if (change(snapshot)) Save(snapshot);
+        }
+    }
+
+    private static void Save(AppSettings settings)
     {
         lock (Gate)
         {
             Normalize(settings);
-            _cache = settings;
+            _cache = settings.Copy();
             try
             {
                 SaveCore(FilePath, settings);
             }
-            catch
+            catch (Exception ex)
             {
-                // 应用目录不可写 → 回落 LocalAppData（仅一次）
-                try
+                if (!_useLegacyFallback)
                 {
-                    if (!_useLegacyFallback)
+                    try
                     {
-                        _useLegacyFallback = true;
                         SaveCore(LegacyFilePath, settings);
+                        _useLegacyFallback = true;
+                        return;
                     }
+                    catch (Exception fallback) { RuntimeLog.WriteException("设置回退保存", fallback); }
                 }
-                catch { /* 持久化失败：内存态继续生效 */ }
+                RuntimeLog.WriteException("设置保存", ex);
             }
         }
     }
@@ -206,7 +230,7 @@ public static class SettingsStore
         {
             var s = Load();
             s.Calibrations.RemoveAll(c => c.Vid == entry.Vid && c.Pid == entry.Pid);
-            s.Calibrations.Add(entry);
+            s.Calibrations.Add(entry.Copy());
             Save(s);
         }
     }

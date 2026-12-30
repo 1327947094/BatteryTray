@@ -25,7 +25,8 @@ public sealed class TrayThread
     private readonly ManualResetEventSlim _exited = new(false);
 
     private User32Native.WndProc? _wndProcDelegate;
-    private IntPtr _icon;               // 当前 HICON（系统已拷贝，本地用于销毁）
+    // 每个受监控设备仅保留最近一张图，所有权归托盘线程。
+    private readonly Dictionary<string, (int? Percent, ChargeState Charge, int Size, IntPtr Handle)> _icons = new();
     private bool _iconAdded;
     private string? _lastIconKey;       // 上次成功绘制的图标键，未变化跳过重绘
     private static readonly uint TaskbarCreatedMsg =
@@ -135,6 +136,8 @@ public sealed class TrayThread
         finally
         {
             DeleteIcon();
+            foreach (var icon in _icons.Values) TrayArt.Destroy(icon.Handle);
+            _icons.Clear();
             _hwnd = IntPtr.Zero;
             _exited.Set();
         }
@@ -191,16 +194,15 @@ public sealed class TrayThread
                     case ROTATE_TIMER_ID:
                         _displayIndex++;
                         UpdateIcon();
-                        try
+                        if (Native.ConsoleHelper.DebugEnabled)
                         {
                             var rs = BatteryService.Last;
                             if (rs.Count > 0)
                             {
                                 int i = ((_displayIndex % rs.Count) + rs.Count) % rs.Count;
-                                Native.ConsoleHelper.WriteLine($"[tray] rotate → {rs[i].DisplayName} {rs[i].PercentText} {rs[i].ChargeText}");
+                                Native.ConsoleHelper.WriteDebug($"[tray] rotate → {rs[i].DisplayName} {rs[i].PercentText} {rs[i].ChargeText}");
                             }
                         }
-                        catch { }
                         break;
                     case CLICK_DEBOUNCE_ID:
                         // 单击确认（期间没有双击）→ 在托盘图标正上方弹弹窗
@@ -339,9 +341,18 @@ public sealed class TrayThread
         string iconKey = $"{glyphKey}|{cur?.Percent}|{cur?.Charge}|{px}|{tip}";
         if (!force && _iconAdded && iconKey == _lastIconKey) return;
 
-        var glyph = AssetStore.TryGetGlyph(AssetStore.GlyphFile(glyphKey));
-        IntPtr hIcon = TrayArt.DrawDeviceIcon(cur?.Percent, cur?.Charge ?? ChargeState.Unknown, glyph, px);
-        if (hIcon == IntPtr.Zero) return;
+        var charge = cur?.Charge ?? ChargeState.Unknown;
+        if (!_icons.TryGetValue(glyphKey, out var cached) || cached.Percent != cur?.Percent
+            || cached.Charge != charge || cached.Size != px)
+        {
+            var glyph = AssetStore.TryGetGlyph(AssetStore.GlyphFile(glyphKey));
+            var next = TrayArt.DrawDeviceIcon(cur?.Percent, charge, glyph, px);
+            if (next == IntPtr.Zero) return;
+            if (cached.Handle != IntPtr.Zero) TrayArt.Destroy(cached.Handle);
+            cached = (cur?.Percent, charge, px, next);
+            _icons[glyphKey] = cached;
+        }
+        IntPtr hIcon = cached.Handle;
 
         var data = new ShellNative.NOTIFYICONDATAW
         {
@@ -367,10 +378,6 @@ public sealed class TrayThread
         }
         // 只有成功才记键；添加/修改失败时清键，下次 UpdateIcon 强制重试
         _lastIconKey = ok ? iconKey : null;
-
-        // 本地旧句柄销毁（系统已拷贝）
-        if (_icon != IntPtr.Zero) TrayArt.Destroy(_icon);
-        _icon = hIcon;
     }
 
     /// <summary>
@@ -448,11 +455,6 @@ public sealed class TrayThread
             ShellNative.Shell_NotifyIconW(ShellNative.NIM_DELETE, ref data);
             _iconAdded = false;
             _lastIconKey = null;
-        }
-        if (_icon != IntPtr.Zero)
-        {
-            TrayArt.Destroy(_icon);
-            _icon = IntPtr.Zero;
         }
     }
 }
